@@ -1,0 +1,86 @@
+name: OCI A1 인스턴스 생성 재시도
+
+on:
+  schedule:
+    # 30분마다 시작해서 한 번에 25분씩 60초 간격으로 재시도 (UTC 기준, 정각 혼잡 피해서 7분/37분)
+    - cron: "7,37 * * * *"
+  workflow_dispatch: {} # Actions 탭에서 수동 실행
+
+# 실행이 겹치지 않게: 이전 실행이 아직 돌고 있으면 새 실행은 대기
+concurrency:
+  group: oci-launch-retry
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write # 성공하면 이 워크플로를 스스로 비활성화
+  issues: write # 성공 알림용 이슈 생성
+
+jobs:
+  launch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      OCI_CLI_SUPPRESS_FILE_PERMISSIONS_WARNING: "True"
+      DISPLAY_NAME: chunkbook-server
+      OCPUS: "1"
+      MEMORY_GB: "6"
+      INTERVAL: "60"
+      BACKOFF: "300"
+      RUN_MINUTES: "25"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: OCI CLI 설치
+        run: |
+          pipx install oci-cli
+          oci --version
+
+      - name: OCI 인증 설정 (~/.oci/config)
+        env:
+          OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+          OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_REGION: ${{ secrets.OCI_REGION }}
+          OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+          OCI_SSH_PUBLIC_KEY: ${{ secrets.OCI_SSH_PUBLIC_KEY }}
+        run: |
+          umask 077
+          mkdir -p ~/.oci
+          printf '%s\n' "$OCI_PRIVATE_KEY" > ~/.oci/oci_api_key.pem
+          printf '%s\n' "$OCI_SSH_PUBLIC_KEY" > ~/.oci/ssh_key.pub
+          cat > ~/.oci/config <<EOF
+          [DEFAULT]
+          user=$OCI_USER_OCID
+          fingerprint=$OCI_FINGERPRINT
+          tenancy=$OCI_TENANCY_OCID
+          region=$OCI_REGION
+          key_file=$HOME/.oci/oci_api_key.pem
+          EOF
+
+      - name: 인스턴스 생성 재시도
+        id: launch
+        env:
+          COMPARTMENT_ID: ${{ secrets.OCI_COMPARTMENT_ID }}
+          SUBNET_ID: ${{ secrets.OCI_SUBNET_ID }}
+          IMAGE_ID: ${{ secrets.OCI_IMAGE_ID }}
+          AD: ${{ secrets.OCI_AD }}
+        run: SSH_KEY_FILE="$HOME/.oci/ssh_key.pub" bash scripts/oci-launch-retry.sh
+
+      - name: 성공 시 워크플로 끄고 알림 이슈 만들기
+        if: steps.launch.outputs.result == 'success' || steps.launch.outputs.result == 'exists'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RESULT: ${{ steps.launch.outputs.result }}
+        run: |
+          gh api -X PUT "repos/$REPO/actions/workflows/oci-launch-retry.yml/disable"
+          if [ "$RESULT" = "success" ]; then msg="인스턴스 생성에 성공했어요."; else msg="같은 이름의 인스턴스가 이미 있어요."; fi
+          gh api "repos/$REPO/issues" \
+            -f title="OCI 인스턴스 생성 완료 (${DISPLAY_NAME})" \
+            -f body="${msg} 재시도 워크플로는 자동으로 꺼졌어요.
+
+          공인 IP는 OCI 콘솔(Compute > Instances > ${DISPLAY_NAME})이나 맥에서 아래로 확인하세요.
+          \`oci compute instance list --compartment-id <tenancy> --display-name ${DISPLAY_NAME}\` 후 \`oci compute instance list-vnics --instance-id <id>\`
+
+          실행 로그: ${{ github.server_url }}/${REPO}/actions/runs/${{ github.run_id }}"
